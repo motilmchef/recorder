@@ -407,7 +407,7 @@ async function transcribeChunk(id, i) {
   if (s.texts[i]) return;
   const blob = await getChunk(id, i);
   if (!blob || blob.size < 2000) { await updateSession(id, x => x.texts[i] = '(silence)'); refresh(id); return; }
-  const prev = i > 0 ? (s.texts[i - 1] || '').slice(-200) : '';
+  const prev = i > 0 ? (s.texts[i - 1] || '').replace('(silence)', '').slice(-200) : '';
   const text = await transcribeBlob(blob, `part${i}.${extFor(blob.type)}`, prev);
   await updateSession(id, x => x.texts[i] = text || '(silence)'); refresh(id);
 }
@@ -430,10 +430,16 @@ async function transcribeBlob(blob, name, prev) {
     catch (e) { throw new Error(e.name === 'AbortError' ? 'Transcription took too long. Keep the app open and tap "Try again".' : 'No internet? ' + e.message); }
     finally { clearTimeout(t); }
   };
-  let r = await send(st.tModel, true);
-  if (r.status === 400) r = await send('whisper-1', false);   // model refused chunking → whisper writes long audio fully
-  if (!r.ok) throw new Error('Transcription failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
-  return ((await r.json()).text || '').trim();
+  // Try 3 ways, stop at the first that gives text: chunked → plain → whisper (writes long audio fully).
+  let last = '';
+  for (const [model, chunk] of [[st.tModel, true], [st.tModel, false], ['whisper-1', false]]) {
+    const r = await send(model, chunk);
+    if (!r.ok) { last = 'Transcription failed (' + r.status + '): ' + (await r.text()).slice(0, 200); continue; }
+    const text = ((await r.json()).text || '').trim();
+    if (text) return text;
+  }
+  if (last) throw new Error(last);
+  return '';
 }
 
 

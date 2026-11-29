@@ -1,5 +1,5 @@
 // Lets the app open even without internet. Always tries the newest version first.
-const CACHE = 'recorder-v6';
+const CACHE = 'recorder-v7';
 const FILES = ['./', 'index.html', 'manifest.json', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))));
