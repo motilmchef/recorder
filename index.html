@@ -88,13 +88,14 @@
   <div class="card">
     <button id="recBtn"><span class="dot"></span><span id="recLabel">Record meeting</span></button>
     <div id="timer" class="hidden">00:00</div>
-    <p class="hint" id="recHint">Keep this screen open while recording. The screen will stay on.</p>
+    <button id="resumeBtn" class="primary hidden" style="width:100%;min-height:90px;font-size:26px;margin-top:12px">▶ Tap to continue recording</button>
+    <p class="hint" id="recHint">Best: keep this screen open. If you leave the app, recording continues when you come back (the time away is not recorded).</p>
   </div>
 
   <div class="card">
-    <button id="importBtn" style="width:100%">📞 Transcribe a call recording</button>
+    <button id="importBtn" style="width:100%">📂 Transcribe a recording</button>
     <input id="fileIn" type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.aac" class="hidden">
-    <p class="hint">Record the call in the iPhone Phone app. In Notes, open the recording → Share → Save to Files. Then pick it here.</p>
+    <p class="hint">Need the phone during a long lesson? Record in Voice Memos → Share → Save to Files → pick it here. Calls: Notes → recording → Share → Save to Files.</p>
   </div>
 
   <h2>My recordings</h2>
@@ -214,26 +215,35 @@ async function tx(store, mode, fn) {
 const putSession = s => tx('sessions', 'readwrite', st => st.put(s));
 const getSession = id => tx('sessions', 'readonly', st => st.get(id));
 const allSessions = () => tx('sessions', 'readonly', st => st.getAll());
+const updateSession = (id, fn) => tx('sessions', 'readwrite', st => {
+  const r = st.get(id); r.onsuccess = () => { if (r.result) { fn(r.result); st.put(r.result); } }; });
 const putChunk = (id, i, blob) => tx('chunks', 'readwrite', st => st.put(blob, id + ':' + i));
 const getChunk = (id, i) => tx('chunks', 'readonly', st => st.get(id + ':' + i));
 async function deleteSession(s) {
-  await tx('chunks', 'readwrite', st => { for (let i = 0; i < s.chunkCount; i++) st.delete(s.id + ':' + i); });
+  await tx('chunks', 'readwrite', st => { for (let i = 0; i < s.chunkCount; i++) st.delete(s.id + ':' + i); st.delete(s.id + ':orig'); });
   await tx('sessions', 'readwrite', st => st.delete(s.id));
 }
 
 // ---------- Live recording ----------
-let stream, rec, recording = false, seg = 0, segTimer, tick, startedAt, wakeLock, cur;
+// If she leaves the app, iPhone switches the mic off. We save what was recorded so far,
+// and when she comes back the recording continues by itself (the time away is not recorded).
+let stream, rec, recording = false, paused = false, seg = 0, segTimer, tick, startedAt, wakeLock, cur;
+
+const getMic = () => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+const micAlive = () => !!stream?.getAudioTracks().some(t => t.readyState === 'live');
+async function keepAwake() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+function watchMic() { stream.getAudioTracks().forEach(t => t.onended = () => { if (recording && !document.hidden) resumeRecording(); }); }
 
 async function startRecording() {
   if (!getSettings().openai) { toast('First add your OpenAI key in Settings'); show('settings'); return; }
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  try { stream = await getMic(); }
   catch { toast('Microphone blocked. Allow it in iPhone Settings → Safari → Microphone.', 5000); return; }
   const now = Date.now();
   cur = { id: String(now), title: $('titleIn').value.trim() || 'Meeting', kind: 'meeting', created: now,
-          duration: 0, chunkCount: 0, texts: [], summary: '', status: 'recording', error: '' };
+          duration: 0, chunkCount: 0, texts: [], breaks: [], summary: '', status: 'recording', error: '' };
   await putSession(cur);
-  recording = true; seg = 0; startedAt = now;
-  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  recording = true; paused = false; seg = 0; startedAt = now;
+  watchMic(); keepAwake();
   startSegment();
   $('recBtn').classList.add('on'); $('recLabel').textContent = 'Stop'; $('timer').classList.remove('hidden');
   tick = setInterval(() => $('timer').textContent = fmtDur((Date.now() - startedAt) / 1000), 500);
@@ -241,58 +251,86 @@ async function startRecording() {
 
 function startSegment() {
   const type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => window.MediaRecorder?.isTypeSupported?.(t)) || '';
-  rec = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 64000 });
+  const r = rec = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 64000 });
   const parts = [], idx = seg++, session = cur;
-  rec.ondataavailable = e => e.data.size && parts.push(e.data);
-  rec.onstop = async () => {
-    const blob = new Blob(parts, { type: rec.mimeType || type || 'audio/mp4' });
-    if (recording) startSegment();             // start the next piece right away
+  r.ondataavailable = e => e.data.size && parts.push(e.data);
+  r.onstop = async () => {
+    const blob = new Blob(parts, { type: r.mimeType || type || 'audio/mp4' });
+    if (recording && !paused) { if (micAlive()) startSegment(); else resumeRecording(); }   // start the next piece right away
     await putChunk(session.id, idx, blob);
     session.chunkCount = Math.max(session.chunkCount, idx + 1);
-    await putSession(session);
+    await updateSession(session.id, x => x.chunkCount = Math.max(x.chunkCount, idx + 1));
     queue(session.id, () => transcribeChunk(session.id, idx));
     if (!recording) finishRecording(session);
   };
-  rec.start(1000);
-  segTimer = setTimeout(() => rec.state === 'recording' && rec.stop(), SEGMENT_MS);
+  r.start(1000);
+  segTimer = setTimeout(() => r.state === 'recording' && r.stop(), SEGMENT_MS);
 }
+
+// Left the app: close the current piece now, so nothing recorded is lost.
+function pauseRecording() {
+  if (!recording || paused) return;
+  paused = true; clearTimeout(segTimer);
+  if (rec && rec.state !== 'inactive') rec.stop();
+}
+
+async function resumeRecording() {
+  if (!recording) return;
+  paused = true; clearTimeout(segTimer);
+  if (rec && rec.state !== 'inactive') await new Promise(res => { rec.addEventListener('stop', res, { once: true }); rec.stop(); });
+  stream?.getTracks().forEach(t => t.stop());
+  try { stream = await getMic(); }
+  catch { $('resumeBtn').classList.remove('hidden'); return; }       // e.g. during a phone call: she taps to continue
+  if (!recording) { stream.getTracks().forEach(t => t.stop()); return; }
+  const at = seg; await updateSession(cur.id, x => x.breaks = [...(x.breaks || []), at]);
+  paused = false; $('resumeBtn').classList.add('hidden');
+  watchMic(); keepAwake(); startSegment();
+  toast('Recording continues ✓');
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!recording) return;
+  if (document.hidden) pauseRecording();
+  else if (paused || !micAlive()) resumeRecording();
+});
 
 function stopRecording() {
   recording = false; clearTimeout(segTimer); clearInterval(tick);
   cur.duration = (Date.now() - startedAt) / 1000;
-  if (rec.state !== 'inactive') rec.stop();
+  $('resumeBtn').classList.add('hidden');
+  if (rec && rec.state !== 'inactive') rec.stop(); else finishRecording(cur);
   $('recBtn').classList.remove('on'); $('recLabel').textContent = 'Record meeting'; $('timer').classList.add('hidden');
   $('titleIn').value = '';
 }
 
 async function finishRecording(session) {
-  stream.getTracks().forEach(t => t.stop());
+  stream?.getTracks().forEach(t => t.stop());
   try { await wakeLock?.release(); } catch {}
-  session.status = 'working'; await putSession(session);
+  await updateSession(session.id, x => { x.status = 'working'; x.duration = session.duration; });
   queue(session.id, () => summarize(session.id));
   queueUpload(session.id);
   openDetail(session.id);
 }
 
-// ---------- Import a call recording ----------
+// ---------- Import a recording (phone call, Voice Memos, any audio file) ----------
 async function importFile(file) {
   if (!getSettings().openai) { toast('First add your OpenAI key in Settings'); show('settings'); return; }
-  toast('Preparing the recording…', 4000);
   const now = Date.now();
-  const s = { id: String(now), title: $('titleIn').value.trim() || file.name.replace(/\.[^.]+$/, '') || 'Call',
+  const s = { id: String(now), title: $('titleIn').value.trim() || file.name.replace(/\.[^.]+$/, '') || 'Recording',
               kind: 'call', created: now, duration: 0, chunkCount: 0, texts: [], summary: '', status: 'working', error: '' };
   try {
-    let pieces;
     if (file.size <= MAX_UPLOAD) {
-      pieces = [file];
+      toast('Preparing the recording…', 4000);
+      await putChunk(s.id, 0, file); s.chunkCount = 1;
       s.duration = await audioDuration(file);
     } else {
-      const { chunks, duration } = await splitToWav(file);   // long file: cut into 10-min pieces
-      pieces = chunks; s.duration = duration;
+      // Long lesson: keep the original sound as is, and cut a light copy into 10-min pieces for the text.
+      toast('Long recording – preparing it. Keep the app open…', 15000);
+      await putChunk(s.id, 'orig', file); s.hasOrig = true; s.origExt = (file.name.match(/\.(\w+)$/) || [0, 'm4a'])[1];
+      const { count, duration } = await splitToWav(file, (i, blob) => putChunk(s.id, i, blob));
+      s.chunkCount = count; s.duration = duration;
     }
-    for (let i = 0; i < pieces.length; i++) await putChunk(s.id, i, pieces[i]);
-    s.chunkCount = pieces.length;
-  } catch (e) { toast('Could not read this audio file.', 4000); return; }
+  } catch (e) { toast('Could not read this audio file. If it is very long (3+ hours), cut it in two.', 6000); return; }
   $('titleIn').value = '';
   await putSession(s);
   processAll(s.id);
@@ -306,14 +344,33 @@ function audioDuration(file) {
     a.src = URL.createObjectURL(file); });
 }
 
-async function splitToWav(file) {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+// Decodes at 16 kHz (speech quality) to keep phone memory low, then saves one 10-min piece at a time.
+async function splitToWav(file, save) {
+  const rate = 16000;
+  let ctx; try { ctx = new AudioContext({ sampleRate: rate }); } catch { ctx = new (window.AudioContext || window.webkitAudioContext)(); }
   const audio = await ctx.decodeAudioData(await file.arrayBuffer()); ctx.close();
-  const rate = 16000, off = new OfflineAudioContext(1, Math.ceil(audio.duration * rate), rate);
-  const src = off.createBufferSource(); src.buffer = audio; src.connect(off.destination); src.start();
-  const data = (await off.startRendering()).getChannelData(0), size = rate * 600, chunks = [];
-  for (let i = 0; i < data.length; i += size) chunks.push(wav(data.subarray(i, i + size), rate));
-  return { chunks, duration: audio.duration };
+  const src = audio.sampleRate, size = src * 600, chans = [];
+  for (let c = 0; c < audio.numberOfChannels; c++) chans.push(audio.getChannelData(c));
+  let count = 0;
+  for (let i = 0; i < audio.length; i += size) {
+    let piece = chans[0].subarray(i, i + size);
+    if (chans.length > 1) {
+      const m = new Float32Array(piece.length);
+      for (const ch of chans) { const p = ch.subarray(i, i + size); for (let k = 0; k < m.length; k++) m[k] += p[k] / chans.length; }
+      piece = m;
+    }
+    await save(count++, wav(src === rate ? piece : resample(piece, src, rate), rate));
+  }
+  return { count, duration: audio.duration };
+}
+
+function resample(data, from, to) {
+  const ratio = from / to, out = new Float32Array(Math.floor(data.length / ratio));
+  for (let j = 0; j < out.length; j++) {
+    const a = Math.floor(j * ratio), b = Math.max(a + 1, Math.floor((j + 1) * ratio));
+    let sum = 0; for (let k = a; k < b; k++) sum += data[k]; out[j] = sum / (b - a);
+  }
+  return out;
 }
 
 function wav(samples, rate) {
@@ -331,12 +388,12 @@ function wav(samples, rate) {
 const queues = {};
 function queue(id, job) {
   queues[id] = (queues[id] || Promise.resolve()).then(job).catch(async e => {
-    const s = await getSession(id); s.status = 'error'; s.error = e.message || String(e); await putSession(s); refresh(id);
+    await updateSession(id, x => { x.status = 'error'; x.error = e.message || String(e); }); refresh(id);
   });
   return queues[id];
 }
 async function processAll(id) {
-  const s = await getSession(id); s.status = 'working'; s.error = ''; await putSession(s); refresh(id);
+  await updateSession(id, x => { x.status = 'working'; x.error = ''; }); refresh(id); const s = await getSession(id);
   for (let i = 0; i < s.chunkCount; i++) queue(id, () => transcribeChunk(id, i));
   queue(id, () => summarize(id));
 }
@@ -346,6 +403,7 @@ async function transcribeChunk(id, i) {
   let s = await getSession(id);
   if (s.texts[i]) return;
   const blob = await getChunk(id, i), st = getSettings();
+  if (!blob || blob.size < 2000) { await updateSession(id, x => x.texts[i] = '(silence)'); refresh(id); return; }
   const fd = new FormData();
   fd.append('file', blob, `part${i}.${extFor(blob.type)}`);
   fd.append('model', st.tModel);
@@ -356,7 +414,7 @@ async function transcribeChunk(id, i) {
     method: 'POST', headers: { Authorization: 'Bearer ' + st.openai }, body: fd });
   if (!r.ok) throw new Error('Transcription failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
   const text = ((await r.json()).text || '').trim();
-  s = await getSession(id); s.texts[i] = text || '(silence)'; await putSession(s); refresh(id);
+  await updateSession(id, x => x.texts[i] = text || '(silence)'); refresh(id);
 }
 
 // ---------- Summary + highlights ----------
@@ -374,7 +432,7 @@ Be short, clear and factual. Do not invent anything that is not in the transcrip
 async function summarize(id) {
   let s = await getSession(id);
   if (s.texts.length < s.chunkCount || s.texts.some(t => !t)) throw new Error('Some parts are not transcribed yet. Tap "Try again".');
-  const transcript = s.texts.join('\n\n'), st = getSettings();
+  const transcript = joinTexts(s), st = getSettings();
   let out;
   if (st.engine === 'claude') {
     if (!st.anthropic) throw new Error('Add an Anthropic key in Settings, or choose OpenAI for the summary.');
@@ -394,15 +452,18 @@ async function summarize(id) {
     if (!r.ok) throw new Error('Summary failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
     out = (await r.json()).choices[0].message.content;
   }
-  s = await getSession(id); s.summary = out.trim(); s.status = 'done'; s.error = ''; await putSession(s); refresh(id);
+  await updateSession(id, x => { x.summary = out.trim(); x.status = 'done'; x.error = ''; }); refresh(id);
   queueUpload(id);
 }
 
 // ---------- .txt file ----------
+function joinTexts(s) {
+  return s.texts.map((t, i) => (i && s.breaks?.includes(i) ? '— (recording paused here) —\n\n' : '') + (t || '')).filter(Boolean).join('\n\n');
+}
 function buildTxt(s) {
   return [s.title, fmtDate(s.created) + '  ·  ' + (s.kind === 'call' ? 'Phone call' : 'Meeting') + '  ·  ' + fmtDur(s.duration), '',
     '==============================', 'SUMMARY & HIGHLIGHTS', '==============================', s.summary || '(not ready)', '',
-    '==============================', 'FULL TRANSCRIPT', '==============================', s.texts.join('\n\n'), ''].join('\n');
+    '==============================', 'FULL TRANSCRIPT', '==============================', joinTexts(s), ''].join('\n');
 }
 function baseName(s) {
   const d = new Date(s.created), p = n => String(n).padStart(2, '0');
@@ -411,6 +472,7 @@ function baseName(s) {
 }
 const fileName = s => baseName(s) + '.txt';
 async function audioFiles(s) {
+  if (s.hasOrig) { const o = await getChunk(s.id, 'orig'); return o ? [new File([o], `${baseName(s)}.${s.origExt || 'm4a'}`, { type: o.type || 'audio/mp4' })] : []; }
   const files = [];
   for (let i = 0; i < s.chunkCount; i++) {
     const blob = await getChunk(s.id, i); if (!blob) continue;
@@ -464,11 +526,21 @@ async function dbxToken() {
 }
 // Dropbox needs this header in plain ASCII, so Hebrew letters are written as \uXXXX codes.
 const asciiJson = o => JSON.stringify(o).replace(/[\u007f-￿]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-async function dbxUpload(name, blob) {
-  const r = await fetch('https://content.dropboxapi.com/2/files/upload', { method: 'POST', body: blob, headers: {
-    Authorization: 'Bearer ' + await dbxToken(), 'Content-Type': 'application/octet-stream',
-    'Dropbox-API-Arg': asciiJson({ path: '/' + name, mode: 'overwrite', mute: true }) } });
+async function dbxCall(url, body, arg) {
+  const r = await fetch(url, { method: 'POST', body, headers: { Authorization: 'Bearer ' + await dbxToken(),
+    'Content-Type': 'application/octet-stream', 'Dropbox-API-Arg': asciiJson(arg) } });
   if (!r.ok) throw new Error('Dropbox upload failed (' + r.status + '): ' + (await r.text()).slice(0, 150));
+  return r.json();
+}
+async function dbxUpload(name, blob) {
+  const C = 'https://content.dropboxapi.com/2/files/', commit = { path: '/' + name, mode: 'overwrite', mute: true };
+  const PART = 32 * 1024 * 1024;
+  if (blob.size <= 100 * 1024 * 1024) return dbxCall(C + 'upload', blob, commit);
+  const { session_id } = await dbxCall(C + 'upload_session/start', blob.slice(0, PART), {});
+  let off = PART;
+  for (; off + PART < blob.size; off += PART)
+    await dbxCall(C + 'upload_session/append_v2', blob.slice(off, off + PART), { cursor: { session_id, offset: off } });
+  return dbxCall(C + 'upload_session/finish', blob.slice(off), { cursor: { session_id, offset: off }, commit });
 }
 // Sound goes up as soon as the recording ends; the text goes up when the summary is ready.
 async function uploadSession(id) {
@@ -476,16 +548,16 @@ async function uploadSession(id) {
   let s = await getSession(id);
   if (!s.audioUp && s.chunkCount && s.status !== 'recording') {
     for (const f of await audioFiles(s)) await dbxUpload(f.name, f);
-    s = await getSession(id); s.audioUp = true; s.upError = ''; await putSession(s); refresh(id);
+    await updateSession(id, x => { x.audioUp = true; x.upError = ''; }); s = await getSession(id); refresh(id);
   }
   if (!s.txtUp && s.status === 'done') {
     await dbxUpload(fileName(s), new Blob(['﻿' + buildTxt(s)], { type: 'text/plain' }));
-    s = await getSession(id); s.txtUp = true; s.upError = ''; await putSession(s); refresh(id);
+    await updateSession(id, x => { x.txtUp = true; x.upError = ''; }); refresh(id);
   }
 }
 function queueUpload(id) {
   return queue(id + ':up', () => uploadSession(id).catch(async e => {
-    const s = await getSession(id); s.upError = e.message || String(e); await putSession(s); refresh(id); }));
+    await updateSession(id, x => x.upError = e.message || String(e)); refresh(id); }));
 }
 async function uploadPending() { for (const s of await allSessions()) if (!s.audioUp || (s.status === 'done' && !s.txtUp)) queueUpload(s.id); }
 function renderDbx() {
@@ -527,7 +599,7 @@ async function renderDetail() {
   $('dStatus').textContent = s.status === 'done' ? '' : s.status === 'error' ? '⚠ ' + s.error :
     s.status === 'recording' ? 'Still recording…' : done < s.chunkCount ? `Turning speech into text… part ${done + 1} of ${s.chunkCount}` : 'Writing the summary…';
   $('dSummary').textContent = s.summary || '…';
-  $('dTranscript').textContent = s.texts.filter(Boolean).join('\n\n') || '…';
+  $('dTranscript').textContent = joinTexts(s) || '…';
   $('saveBtn').disabled = $('copyBtn').disabled = s.status !== 'done';
   const allUp = s.audioUp && s.txtUp;
   $('dDropbox').textContent = !dbx.connected() ? '' : s.upError ? '⚠ ' + s.upError :
@@ -550,18 +622,19 @@ function refresh(id) { if (!$('detail').classList.contains('hidden') && id === o
 // ---------- Wiring ----------
 $('recBtn').onclick = () => recording ? stopRecording() : startRecording();
 $('importBtn').onclick = () => $('fileIn').click();
+$('resumeBtn').onclick = resumeRecording;
 $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f); };
 $('back').onclick = () => { openId = null; show('home'); renderList(); };
 $('saveBtn').onclick = async () => saveTxt(await getSession(openId));
 $('audioBtn').onclick = async () => saveAudio(await getSession(openId));
-$('upBtn').onclick = async () => { const s = await getSession(openId); s.upError = ''; await putSession(s); renderDetail(); queueUpload(openId); };
+$('upBtn').onclick = async () => { await updateSession(openId, x => x.upError = ''); renderDetail(); queueUpload(openId); };
 $('dbxBanner').onclick = () => $('openSettings').onclick();
 $('dbxConnect').onclick = dbxStart;
 $('dbxFinish').onclick = dbxFinish;
 $('dbxOff').onclick = () => { if (confirm('Stop saving to Dropbox?')) { dbx.set(null); renderDbx(); } };
 $('copyBtn').onclick = async () => { await navigator.clipboard.writeText(buildTxt(await getSession(openId))); toast('Copied'); };
 $('retryBtn').onclick = () => processAll(openId);
-$('resumBtn').onclick = async () => { const s = await getSession(openId); s.status = 'working'; s.summary = ''; s.txtUp = false; await putSession(s); renderDetail(); queue(openId, () => summarize(openId)); };
+$('resumBtn').onclick = async () => { await updateSession(openId, x => { x.status = 'working'; x.summary = ''; x.txtUp = false; }); renderDetail(); queue(openId, () => summarize(openId)); };
 $('delBtn').onclick = async () => { if (!confirm('Delete this recording and its text?')) return; await deleteSession(await getSession(openId)); $('back').onclick(); };
 
 const FIELDS = { sOpenai: 'openai', sAnthropic: 'anthropic', sLang: 'lang', sEngine: 'engine', sTModel: 'tModel', sOModel: 'oModel', sCModel: 'cModel' };
