@@ -80,6 +80,8 @@
 <section id="home">
   <h1>Recorder <button id="openSettings" aria-label="Settings">⚙ Settings</button></h1>
 
+  <button id="dbxBanner" class="hidden" style="width:100%;border-color:var(--accent);color:var(--accent)">☁ Connect Dropbox – save every recording automatically</button>
+
   <label for="titleIn">Name (optional)</label>
   <input id="titleIn" placeholder="e.g. Supplier meeting" dir="auto">
 
@@ -106,8 +108,14 @@
   <div id="dMeta" class="hint"></div>
   <div id="dStatus" class="hint" style="font-size:20px;color:var(--accent)"></div>
 
-  <div class="row" style="margin-top:16px">
-    <button id="saveBtn" class="primary">💾 Save .txt to Dropbox</button>
+  <div id="dDropbox" class="hint" style="font-size:20px;margin-top:10px"></div>
+
+  <div class="card" id="audioBox"><h2 style="margin-top:0">Sound</h2><div id="dAudio"></div></div>
+
+  <div class="row">
+    <button id="upBtn" class="primary">☁ Save to Dropbox now</button>
+    <button id="saveBtn">💾 Save text</button>
+    <button id="audioBtn">🎧 Save sound</button>
     <button id="copyBtn">Copy text</button>
   </div>
 
@@ -128,6 +136,18 @@
 
   <label for="sOpenai">OpenAI key (needed)</label>
   <input id="sOpenai" type="password" autocomplete="off" placeholder="sk-...">
+
+  <div class="card" style="border-color:var(--accent)">
+    <div style="font-weight:700;font-size:22px">☁ Dropbox</div>
+    <p id="dbxState" class="hint"></p>
+    <button id="dbxConnect" class="primary" style="width:100%">Connect Dropbox</button>
+    <div id="dbxCodeBox" class="hidden">
+      <label for="dbxCode">Paste the code from Dropbox</label>
+      <input id="dbxCode" autocomplete="off">
+      <button id="dbxFinish" class="primary" style="width:100%;margin-top:10px">Finish connecting</button>
+    </div>
+    <button id="dbxOff" class="danger hidden" style="width:100%">Disconnect</button>
+  </div>
 
   <label for="sLang">Main language</label>
   <select id="sLang">
@@ -250,6 +270,7 @@ async function finishRecording(session) {
   try { await wakeLock?.release(); } catch {}
   session.status = 'working'; await putSession(session);
   queue(session.id, () => summarize(session.id));
+  queueUpload(session.id);
   openDetail(session.id);
 }
 
@@ -275,6 +296,7 @@ async function importFile(file) {
   $('titleIn').value = '';
   await putSession(s);
   processAll(s.id);
+  queueUpload(s.id);
   openDetail(s.id);
 }
 
@@ -373,6 +395,7 @@ async function summarize(id) {
     out = (await r.json()).choices[0].message.content;
   }
   s = await getSession(id); s.summary = out.trim(); s.status = 'done'; s.error = ''; await putSession(s); refresh(id);
+  queueUpload(id);
 }
 
 // ---------- .txt file ----------
@@ -381,10 +404,96 @@ function buildTxt(s) {
     '==============================', 'SUMMARY & HIGHLIGHTS', '==============================', s.summary || '(not ready)', '',
     '==============================', 'FULL TRANSCRIPT', '==============================', s.texts.join('\n\n'), ''].join('\n');
 }
-function fileName(s) {
+function baseName(s) {
   const d = new Date(s.created), p = n => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
-  return `${stamp}_${s.title.replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, '-').slice(0, 50)}.txt`;
+  return `${stamp}_${s.title.replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, '-').slice(0, 50)}`;
+}
+const fileName = s => baseName(s) + '.txt';
+async function audioFiles(s) {
+  const files = [];
+  for (let i = 0; i < s.chunkCount; i++) {
+    const blob = await getChunk(s.id, i); if (!blob) continue;
+    const part = s.chunkCount > 1 ? `_part${i + 1}` : '';
+    files.push(new File([blob], `${baseName(s)}${part}.${extFor(blob.type)}`, { type: blob.type || 'audio/mp4' }));
+  }
+  return files;
+}
+async function saveAudio(s) {
+  const files = await audioFiles(s);
+  if (navigator.canShare?.({ files })) { try { await navigator.share({ files }); } catch {} return; }
+  for (const f of files) { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); }
+}
+
+// ---------- Dropbox: saves sound + text automatically into Dropbox/Apps/<app name>/ ----------
+// The App key is a public ID (like a shop's name), not a password. The secret is never used.
+const DROPBOX_APP_KEY = '';
+const dbx = {
+  get() { try { return JSON.parse(localStorage.getItem('rec-dropbox') || 'null'); } catch { return null; } },
+  set(v) { v ? localStorage.setItem('rec-dropbox', JSON.stringify(v)) : localStorage.removeItem('rec-dropbox'); },
+  connected() { return !!this.get()?.refresh; },
+};
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function dbxStart() {
+  if (!DROPBOX_APP_KEY) { toast('Dropbox is not set up yet in the app.'); return; }
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  localStorage.setItem('rec-dbx-verifier', verifier);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  window.open('https://www.dropbox.com/oauth2/authorize?' + new URLSearchParams({ client_id: DROPBOX_APP_KEY,
+    response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256', token_access_type: 'offline' }), '_blank');
+  $('dbxCodeBox').classList.remove('hidden');
+}
+async function dbxFinish() {
+  const code = $('dbxCode').value.trim(); if (!code) return;
+  const r = await fetch('https://api.dropboxapi.com/oauth2/token', { method: 'POST', body: new URLSearchParams({
+    grant_type: 'authorization_code', code, client_id: DROPBOX_APP_KEY, code_verifier: localStorage.getItem('rec-dbx-verifier') || '' }) });
+  if (!r.ok) { toast('That code did not work. Tap Connect again and paste the new code.', 4500); return; }
+  const j = await r.json();
+  dbx.set({ refresh: j.refresh_token, access: j.access_token, exp: Date.now() + (j.expires_in - 60) * 1000 });
+  localStorage.removeItem('rec-dbx-verifier'); $('dbxCode').value = ''; $('dbxCodeBox').classList.add('hidden');
+  toast('Dropbox connected ✓'); renderDbx(); uploadPending();
+}
+async function dbxToken() {
+  const t = dbx.get();
+  if (t.access && Date.now() < t.exp) return t.access;
+  const r = await fetch('https://api.dropboxapi.com/oauth2/token', { method: 'POST', body: new URLSearchParams({
+    grant_type: 'refresh_token', refresh_token: t.refresh, client_id: DROPBOX_APP_KEY }) });
+  if (!r.ok) throw new Error('Dropbox login expired. Connect Dropbox again in Settings.');
+  const j = await r.json(); t.access = j.access_token; t.exp = Date.now() + (j.expires_in - 60) * 1000; dbx.set(t);
+  return t.access;
+}
+// Dropbox needs this header in plain ASCII, so Hebrew letters are written as \uXXXX codes.
+const asciiJson = o => JSON.stringify(o).replace(/[\u007f-￿]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+async function dbxUpload(name, blob) {
+  const r = await fetch('https://content.dropboxapi.com/2/files/upload', { method: 'POST', body: blob, headers: {
+    Authorization: 'Bearer ' + await dbxToken(), 'Content-Type': 'application/octet-stream',
+    'Dropbox-API-Arg': asciiJson({ path: '/' + name, mode: 'overwrite', mute: true }) } });
+  if (!r.ok) throw new Error('Dropbox upload failed (' + r.status + '): ' + (await r.text()).slice(0, 150));
+}
+// Sound goes up as soon as the recording ends; the text goes up when the summary is ready.
+async function uploadSession(id) {
+  if (!dbx.connected()) return;
+  let s = await getSession(id);
+  if (!s.audioUp && s.chunkCount && s.status !== 'recording') {
+    for (const f of await audioFiles(s)) await dbxUpload(f.name, f);
+    s = await getSession(id); s.audioUp = true; s.upError = ''; await putSession(s); refresh(id);
+  }
+  if (!s.txtUp && s.status === 'done') {
+    await dbxUpload(fileName(s), new Blob(['﻿' + buildTxt(s)], { type: 'text/plain' }));
+    s = await getSession(id); s.txtUp = true; s.upError = ''; await putSession(s); refresh(id);
+  }
+}
+function queueUpload(id) {
+  return queue(id + ':up', () => uploadSession(id).catch(async e => {
+    const s = await getSession(id); s.upError = e.message || String(e); await putSession(s); refresh(id); }));
+}
+async function uploadPending() { for (const s of await allSessions()) if (!s.audioUp || (s.status === 'done' && !s.txtUp)) queueUpload(s.id); }
+function renderDbx() {
+  const on = dbx.connected();
+  $('dbxState').textContent = on ? '✓ Connected. Sound and text save by themselves to Dropbox → Apps folder.' :
+    'Not connected. Connect once and every recording saves itself.';
+  $('dbxConnect').classList.toggle('hidden', on); $('dbxOff').classList.toggle('hidden', !on);
+  $('dbxBanner').classList.toggle('hidden', on || !DROPBOX_APP_KEY);
 }
 async function saveTxt(s) {
   const file = new File(['﻿' + buildTxt(s)], fileName(s), { type: 'text/plain' });
@@ -420,6 +529,19 @@ async function renderDetail() {
   $('dSummary').textContent = s.summary || '…';
   $('dTranscript').textContent = s.texts.filter(Boolean).join('\n\n') || '…';
   $('saveBtn').disabled = $('copyBtn').disabled = s.status !== 'done';
+  const allUp = s.audioUp && s.txtUp;
+  $('dDropbox').textContent = !dbx.connected() ? '' : s.upError ? '⚠ ' + s.upError :
+    allUp ? '☁ Saved in Dropbox ✓' : s.audioUp ? '☁ Sound saved in Dropbox ✓ · text will follow' : '☁ Saving to Dropbox…';
+  $('upBtn').classList.toggle('hidden', !dbx.connected() || allUp);
+  if ($('dAudio').dataset.id !== s.id || $('dAudio').dataset.n != s.chunkCount) {
+    $('dAudio').dataset.id = s.id; $('dAudio').dataset.n = s.chunkCount; $('dAudio').innerHTML = '';
+    const files = await audioFiles(s);
+    files.forEach((f, i) => { const a = document.createElement('audio'); a.controls = true; a.preload = 'metadata';
+      a.src = URL.createObjectURL(f); a.style.width = '100%';
+      if (files.length > 1) $('dAudio').append(Object.assign(document.createElement('div'), { className: 'hint', textContent: 'Part ' + (i + 1) }));
+      $('dAudio').append(a); });
+    if (!files.length) $('dAudio').innerHTML = '<p class="hint">No sound yet.</p>';
+  }
   $('retryBtn').classList.toggle('hidden', s.status !== 'error');
   $('resumBtn').classList.toggle('hidden', s.status !== 'done');
 }
@@ -431,13 +553,19 @@ $('importBtn').onclick = () => $('fileIn').click();
 $('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f); };
 $('back').onclick = () => { openId = null; show('home'); renderList(); };
 $('saveBtn').onclick = async () => saveTxt(await getSession(openId));
+$('audioBtn').onclick = async () => saveAudio(await getSession(openId));
+$('upBtn').onclick = async () => { const s = await getSession(openId); s.upError = ''; await putSession(s); renderDetail(); queueUpload(openId); };
+$('dbxBanner').onclick = () => $('openSettings').onclick();
+$('dbxConnect').onclick = dbxStart;
+$('dbxFinish').onclick = dbxFinish;
+$('dbxOff').onclick = () => { if (confirm('Stop saving to Dropbox?')) { dbx.set(null); renderDbx(); } };
 $('copyBtn').onclick = async () => { await navigator.clipboard.writeText(buildTxt(await getSession(openId))); toast('Copied'); };
 $('retryBtn').onclick = () => processAll(openId);
-$('resumBtn').onclick = async () => { const s = await getSession(openId); s.status = 'working'; s.summary = ''; await putSession(s); renderDetail(); queue(openId, () => summarize(openId)); };
+$('resumBtn').onclick = async () => { const s = await getSession(openId); s.status = 'working'; s.summary = ''; s.txtUp = false; await putSession(s); renderDetail(); queue(openId, () => summarize(openId)); };
 $('delBtn').onclick = async () => { if (!confirm('Delete this recording and its text?')) return; await deleteSession(await getSession(openId)); $('back').onclick(); };
 
 const FIELDS = { sOpenai: 'openai', sAnthropic: 'anthropic', sLang: 'lang', sEngine: 'engine', sTModel: 'tModel', sOModel: 'oModel', sCModel: 'cModel' };
-$('openSettings').onclick = () => { const st = getSettings(); for (const [el, k] of Object.entries(FIELDS)) $(el).value = st[k]; show('settings'); };
+$('openSettings').onclick = () => { const st = getSettings(); for (const [el, k] of Object.entries(FIELDS)) $(el).value = st[k]; renderDbx(); show('settings'); };
 $('closeSettings').onclick = () => show('home');
 $('saveSettings').onclick = () => { const st = getSettings(); for (const [el, k] of Object.entries(FIELDS)) st[k] = $(el).value.trim() || DEFAULTS[k];
   setSettings(st); toast('Saved'); show('home'); };
@@ -447,7 +575,7 @@ $('saveSettings').onclick = () => { const st = getSettings(); for (const [el, k]
   for (const s of await allSessions()) if (s.status === 'recording' || s.status === 'working') {
     if (s.chunkCount) processAll(s.id); else { s.status = 'error'; s.error = 'Recording was interrupted before any audio was saved.'; await putSession(s); }
   }
-  renderList();
+  renderList(); renderDbx(); uploadPending();
 })();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 </script>
