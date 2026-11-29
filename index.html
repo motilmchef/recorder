@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="darkreader-lock">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Recorder">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Recorder</title>
+<style>
+  :root {
+    --bg: #000; --card: #161616; --line: #3a3a3a;
+    --text: #fff; --muted: #c8c8c8;
+    --rec: #ff3b30; --ok: #34c759; --accent: #ffd60a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 20px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+    max-width: 680px; margin: 0 auto;
+  }
+  h1 { font-size: 30px; margin: 4px 0 16px; display: flex; justify-content: space-between; align-items: center; }
+  h2 { font-size: 24px; margin: 28px 0 12px; }
+  button, .btn {
+    font: inherit; font-weight: 700; color: var(--text); background: var(--card);
+    border: 2px solid var(--line); border-radius: 14px; padding: 14px 18px;
+    min-height: 56px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  }
+  button:active { transform: scale(.98); }
+  button.primary { background: var(--accent); color: #000; border-color: var(--accent); }
+  button.danger { border-color: var(--rec); color: #ff8a80; }
+  button:disabled { opacity: .45; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 150px; }
+  input, select, textarea {
+    font: inherit; width: 100%; color: var(--text); background: #0d0d0d;
+    border: 2px solid var(--line); border-radius: 12px; padding: 12px 14px; min-height: 56px;
+  }
+  label { display: block; font-weight: 700; margin: 14px 0 6px; }
+  .hint { color: var(--muted); font-size: 17px; margin: 6px 0 0; }
+  .card { background: var(--card); border: 2px solid var(--line); border-radius: 18px; padding: 18px; margin: 12px 0; }
+
+  #recBtn {
+    width: 100%; min-height: 150px; font-size: 30px; border-radius: 24px;
+    background: var(--rec); border-color: var(--rec); color: #fff; flex-direction: column;
+  }
+  #recBtn.on { background: #000; color: var(--rec); animation: pulse 1.6s infinite; }
+  #recBtn .dot { width: 28px; height: 28px; border-radius: 50%; background: #fff; }
+  #recBtn.on .dot { background: var(--rec); border-radius: 6px; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 10px rgba(255,59,48,.35); } }
+  #timer { font-size: 44px; font-variant-numeric: tabular-nums; text-align: center; margin: 10px 0 0; }
+
+  .item { display: block; width: 100%; text-align: start; margin: 10px 0; flex-direction: column; align-items: stretch; }
+  .item .t { font-size: 21px; }
+  .item .m { font-weight: 400; color: var(--muted); font-size: 17px; }
+  .badge { display: inline-block; font-size: 16px; font-weight: 700; padding: 2px 10px; border-radius: 99px; margin-top: 6px; }
+  .b-done { background: var(--ok); color: #000; }
+  .b-work { background: var(--accent); color: #000; }
+  .b-err { background: var(--rec); color: #fff; }
+
+  .text { white-space: pre-wrap; unicode-bidi: plaintext; text-align: start; }
+  #summaryBox { border-color: var(--accent); }
+  #summaryBox .text { font-size: 21px; }
+  #transcriptBox .text { font-size: 19px; color: #eee; }
+  .hidden { display: none !important; }
+  #toast {
+    position: fixed; left: 16px; right: 16px; bottom: max(20px, env(safe-area-inset-bottom));
+    background: #fff; color: #000; font-weight: 700; padding: 16px; border-radius: 14px; text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<!-- HOME -->
+<section id="home">
+  <h1>Recorder <button id="openSettings" aria-label="Settings">⚙ Settings</button></h1>
+
+  <label for="titleIn">Name (optional)</label>
+  <input id="titleIn" placeholder="e.g. Supplier meeting" dir="auto">
+
+  <div class="card">
+    <button id="recBtn"><span class="dot"></span><span id="recLabel">Record meeting</span></button>
+    <div id="timer" class="hidden">00:00</div>
+    <p class="hint" id="recHint">Keep this screen open while recording. The screen will stay on.</p>
+  </div>
+
+  <div class="card">
+    <button id="importBtn" style="width:100%">📞 Transcribe a call recording</button>
+    <input id="fileIn" type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.aac" class="hidden">
+    <p class="hint">Record the call in the iPhone Phone app. In Notes, open the recording → Share → Save to Files. Then pick it here.</p>
+  </div>
+
+  <h2>My recordings</h2>
+  <div id="list"></div>
+</section>
+
+<!-- DETAIL -->
+<section id="detail" class="hidden">
+  <h1><button id="back">← Back</button></h1>
+  <div id="dTitle" style="font-size:26px;font-weight:700" dir="auto"></div>
+  <div id="dMeta" class="hint"></div>
+  <div id="dStatus" class="hint" style="font-size:20px;color:var(--accent)"></div>
+
+  <div class="row" style="margin-top:16px">
+    <button id="saveBtn" class="primary">💾 Save .txt to Dropbox</button>
+    <button id="copyBtn">Copy text</button>
+  </div>
+
+  <div class="card" id="summaryBox"><h2 style="margin-top:0">Summary & highlights</h2><div id="dSummary" class="text" dir="auto"></div></div>
+  <div class="card" id="transcriptBox"><h2 style="margin-top:0">Full transcript</h2><div id="dTranscript" class="text" dir="auto"></div></div>
+
+  <div class="row">
+    <button id="retryBtn">↻ Try again</button>
+    <button id="resumBtn">↻ New summary</button>
+    <button id="delBtn" class="danger">Delete</button>
+  </div>
+</section>
+
+<!-- SETTINGS -->
+<section id="settings" class="hidden">
+  <h1>Settings <button id="closeSettings">Done</button></h1>
+  <p class="hint">Keys are saved only on this phone. They are never put in a file.</p>
+
+  <label for="sOpenai">OpenAI key (needed)</label>
+  <input id="sOpenai" type="password" autocomplete="off" placeholder="sk-...">
+
+  <label for="sLang">Main language</label>
+  <select id="sLang">
+    <option value="">Hebrew + English (auto)</option>
+    <option value="he">Hebrew only</option>
+    <option value="en">English only</option>
+  </select>
+
+  <label for="sEngine">Summary made by</label>
+  <select id="sEngine">
+    <option value="openai">OpenAI (same key)</option>
+    <option value="claude">Claude (needs Anthropic key)</option>
+  </select>
+
+  <label for="sAnthropic">Anthropic key (only for Claude)</label>
+  <input id="sAnthropic" type="password" autocomplete="off" placeholder="sk-ant-...">
+
+  <details style="margin-top:18px"><summary style="font-weight:700">Advanced</summary>
+    <label for="sTModel">Transcription model</label><input id="sTModel">
+    <label for="sOModel">OpenAI summary model</label><input id="sOModel">
+    <label for="sCModel">Claude summary model</label><input id="sCModel">
+  </details>
+  <button id="saveSettings" class="primary" style="width:100%;margin-top:22px">Save settings</button>
+</section>
+
+<div id="toast" class="hidden"></div>
+
+<script>
+// ---------- Settings ----------
+const DEFAULTS = { openai: '', anthropic: '', lang: '', engine: 'openai',
+  tModel: 'gpt-4o-transcribe', oModel: 'gpt-4.1-mini', cModel: 'claude-sonnet-5-5' };
+function getSettings() {
+  try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('rec-settings') || '{}') }; }
+  catch { return { ...DEFAULTS }; }
+}
+function setSettings(s) { localStorage.setItem('rec-settings', JSON.stringify(s)); }
+
+const SEGMENT_MS = 10 * 60 * 1000;   // cut live recordings every 10 min (keeps each piece under the 25 MB limit)
+const MAX_UPLOAD = 24 * 1024 * 1024;
+
+// ---------- Small helpers ----------
+const $ = id => document.getElementById(id);
+function toast(msg, ms = 2600) { const t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.add('hidden'), ms); }
+function show(id) { for (const s of ['home', 'detail', 'settings']) $(s).classList.toggle('hidden', s !== id); window.scrollTo(0, 0); }
+function fmtDur(sec) { sec = Math.round(sec || 0); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : String(m).padStart(2, '0')) + ':' + String(s).padStart(2, '0'); }
+function fmtDate(ts) { return new Date(ts).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+function extFor(type) { return type.includes('webm') ? 'webm' : type.includes('wav') ? 'wav' : type.includes('mpeg') ? 'mp3' : 'm4a'; }
+
+// ---------- Storage (IndexedDB keeps audio safe until it is transcribed) ----------
+let dbp;
+function db() {
+  return dbp ||= new Promise((res, rej) => {
+    const r = indexedDB.open('recorder', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('sessions', { keyPath: 'id' }); r.result.createObjectStore('chunks'); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function tx(store, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => { const t = d.transaction(store, mode); const out = fn(t.objectStore(store));
+    t.oncomplete = () => res(out && out.result); t.onerror = () => rej(t.error); });
+}
+const putSession = s => tx('sessions', 'readwrite', st => st.put(s));
+const getSession = id => tx('sessions', 'readonly', st => st.get(id));
+const allSessions = () => tx('sessions', 'readonly', st => st.getAll());
+const putChunk = (id, i, blob) => tx('chunks', 'readwrite', st => st.put(blob, id + ':' + i));
+const getChunk = (id, i) => tx('chunks', 'readonly', st => st.get(id + ':' + i));
+async function deleteSession(s) {
+  await tx('chunks', 'readwrite', st => { for (let i = 0; i < s.chunkCount; i++) st.delete(s.id + ':' + i); });
+  await tx('sessions', 'readwrite', st => st.delete(s.id));
+}
+
+// ---------- Live recording ----------
+let stream, rec, recording = false, seg = 0, segTimer, tick, startedAt, wakeLock, cur;
+
+async function startRecording() {
+  if (!getSettings().openai) { toast('First add your OpenAI key in Settings'); show('settings'); return; }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  catch { toast('Microphone blocked. Allow it in iPhone Settings → Safari → Microphone.', 5000); return; }
+  const now = Date.now();
+  cur = { id: String(now), title: $('titleIn').value.trim() || 'Meeting', kind: 'meeting', created: now,
+          duration: 0, chunkCount: 0, texts: [], summary: '', status: 'recording', error: '' };
+  await putSession(cur);
+  recording = true; seg = 0; startedAt = now;
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  startSegment();
+  $('recBtn').classList.add('on'); $('recLabel').textContent = 'Stop'; $('timer').classList.remove('hidden');
+  tick = setInterval(() => $('timer').textContent = fmtDur((Date.now() - startedAt) / 1000), 500);
+}
+
+function startSegment() {
+  const type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => window.MediaRecorder?.isTypeSupported?.(t)) || '';
+  rec = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 64000 });
+  const parts = [], idx = seg++, session = cur;
+  rec.ondataavailable = e => e.data.size && parts.push(e.data);
+  rec.onstop = async () => {
+    const blob = new Blob(parts, { type: rec.mimeType || type || 'audio/mp4' });
+    if (recording) startSegment();             // start the next piece right away
+    await putChunk(session.id, idx, blob);
+    session.chunkCount = Math.max(session.chunkCount, idx + 1);
+    await putSession(session);
+    queue(session.id, () => transcribeChunk(session.id, idx));
+    if (!recording) finishRecording(session);
+  };
+  rec.start(1000);
+  segTimer = setTimeout(() => rec.state === 'recording' && rec.stop(), SEGMENT_MS);
+}
+
+function stopRecording() {
+  recording = false; clearTimeout(segTimer); clearInterval(tick);
+  cur.duration = (Date.now() - startedAt) / 1000;
+  if (rec.state !== 'inactive') rec.stop();
+  $('recBtn').classList.remove('on'); $('recLabel').textContent = 'Record meeting'; $('timer').classList.add('hidden');
+  $('titleIn').value = '';
+}
+
+async function finishRecording(session) {
+  stream.getTracks().forEach(t => t.stop());
+  try { await wakeLock?.release(); } catch {}
+  session.status = 'working'; await putSession(session);
+  queue(session.id, () => summarize(session.id));
+  openDetail(session.id);
+}
+
+// ---------- Import a call recording ----------
+async function importFile(file) {
+  if (!getSettings().openai) { toast('First add your OpenAI key in Settings'); show('settings'); return; }
+  toast('Preparing the recording…', 4000);
+  const now = Date.now();
+  const s = { id: String(now), title: $('titleIn').value.trim() || file.name.replace(/\.[^.]+$/, '') || 'Call',
+              kind: 'call', created: now, duration: 0, chunkCount: 0, texts: [], summary: '', status: 'working', error: '' };
+  try {
+    let pieces;
+    if (file.size <= MAX_UPLOAD) {
+      pieces = [file];
+      s.duration = await audioDuration(file);
+    } else {
+      const { chunks, duration } = await splitToWav(file);   // long file: cut into 10-min pieces
+      pieces = chunks; s.duration = duration;
+    }
+    for (let i = 0; i < pieces.length; i++) await putChunk(s.id, i, pieces[i]);
+    s.chunkCount = pieces.length;
+  } catch (e) { toast('Could not read this audio file.', 4000); return; }
+  $('titleIn').value = '';
+  await putSession(s);
+  processAll(s.id);
+  openDetail(s.id);
+}
+
+function audioDuration(file) {
+  return new Promise(res => { const a = new Audio(); a.preload = 'metadata';
+    a.onloadedmetadata = () => res(isFinite(a.duration) ? a.duration : 0); a.onerror = () => res(0);
+    a.src = URL.createObjectURL(file); });
+}
+
+async function splitToWav(file) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const audio = await ctx.decodeAudioData(await file.arrayBuffer()); ctx.close();
+  const rate = 16000, off = new OfflineAudioContext(1, Math.ceil(audio.duration * rate), rate);
+  const src = off.createBufferSource(); src.buffer = audio; src.connect(off.destination); src.start();
+  const data = (await off.startRendering()).getChannelData(0), size = rate * 600, chunks = [];
+  for (let i = 0; i < data.length; i += size) chunks.push(wav(data.subarray(i, i + size), rate));
+  return { chunks, duration: audio.duration };
+}
+
+function wav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data');
+  v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// ---------- Work queue: one job at a time per recording ----------
+const queues = {};
+function queue(id, job) {
+  queues[id] = (queues[id] || Promise.resolve()).then(job).catch(async e => {
+    const s = await getSession(id); s.status = 'error'; s.error = e.message || String(e); await putSession(s); refresh(id);
+  });
+  return queues[id];
+}
+async function processAll(id) {
+  const s = await getSession(id); s.status = 'working'; s.error = ''; await putSession(s); refresh(id);
+  for (let i = 0; i < s.chunkCount; i++) queue(id, () => transcribeChunk(id, i));
+  queue(id, () => summarize(id));
+}
+
+// ---------- Speech → text (OpenAI) ----------
+async function transcribeChunk(id, i) {
+  let s = await getSession(id);
+  if (s.texts[i]) return;
+  const blob = await getChunk(id, i), st = getSettings();
+  const fd = new FormData();
+  fd.append('file', blob, `part${i}.${extFor(blob.type)}`);
+  fd.append('model', st.tModel);
+  fd.append('response_format', 'json');
+  if (st.lang) fd.append('language', st.lang);
+  fd.append('prompt', 'Business meeting or phone call of a chef and café/bakery owner. Speech may switch between Hebrew and English. Write Hebrew in Hebrew letters and English in English letters.');
+  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + st.openai }, body: fd });
+  if (!r.ok) throw new Error('Transcription failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
+  const text = ((await r.json()).text || '').trim();
+  s = await getSession(id); s.texts[i] = text || '(silence)'; await putSession(s); refresh(id);
+}
+
+// ---------- Summary + highlights ----------
+const SUMMARY_PROMPT = `You summarize recorded meetings and phone calls for Michal, a chef and business owner (Gan Sipur cafés in Israel, B Bagel bakery in London).
+The transcript may mix Hebrew and English. Write in the main language of the transcript.
+Output plain text only (no markdown, no ** or #). Use these sections, each header in CAPITALS on its own line, skip a section if it has nothing:
+SUMMARY – 3 to 5 short sentences.
+HIGHLIGHTS – 5 to 10 bullets starting with "• ", most important first.
+DECISIONS – bullets.
+ACTION ITEMS – bullets as "• Who – what – by when".
+NUMBERS & DATES – prices, quantities, amounts and dates that were mentioned.
+OPEN QUESTIONS – bullets.
+Be short, clear and factual. Do not invent anything that is not in the transcript.`;
+
+async function summarize(id) {
+  let s = await getSession(id);
+  if (s.texts.length < s.chunkCount || s.texts.some(t => !t)) throw new Error('Some parts are not transcribed yet. Tap "Try again".');
+  const transcript = s.texts.join('\n\n'), st = getSettings();
+  let out;
+  if (st.engine === 'claude') {
+    if (!st.anthropic) throw new Error('Add an Anthropic key in Settings, or choose OpenAI for the summary.');
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': st.anthropic, 'anthropic-version': '2023-06-01',
+                 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: st.cModel, max_tokens: 3000, system: SUMMARY_PROMPT,
+                             messages: [{ role: 'user', content: 'Transcript:\n\n' + transcript }] }) });
+    if (!r.ok) throw new Error('Summary failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
+    out = (await r.json()).content.map(c => c.text || '').join('');
+  } else {
+    const r = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + st.openai },
+      body: JSON.stringify({ model: st.oModel, messages: [
+        { role: 'system', content: SUMMARY_PROMPT }, { role: 'user', content: 'Transcript:\n\n' + transcript }] }) });
+    if (!r.ok) throw new Error('Summary failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
+    out = (await r.json()).choices[0].message.content;
+  }
+  s = await getSession(id); s.summary = out.trim(); s.status = 'done'; s.error = ''; await putSession(s); refresh(id);
+}
+
+// ---------- .txt file ----------
+function buildTxt(s) {
+  return [s.title, fmtDate(s.created) + '  ·  ' + (s.kind === 'call' ? 'Phone call' : 'Meeting') + '  ·  ' + fmtDur(s.duration), '',
+    '==============================', 'SUMMARY & HIGHLIGHTS', '==============================', s.summary || '(not ready)', '',
+    '==============================', 'FULL TRANSCRIPT', '==============================', s.texts.join('\n\n'), ''].join('\n');
+}
+function fileName(s) {
+  const d = new Date(s.created), p = n => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+  return `${stamp}_${s.title.replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, '-').slice(0, 50)}.txt`;
+}
+async function saveTxt(s) {
+  const file = new File(['﻿' + buildTxt(s)], fileName(s), { type: 'text/plain' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+}
+
+// ---------- Screens ----------
+let openId = null;
+async function renderList() {
+  const items = (await allSessions()).sort((a, b) => b.created - a.created);
+  $('list').innerHTML = items.length ? '' : '<p class="hint">No recordings yet.</p>';
+  for (const s of items) {
+    const b = document.createElement('button'); b.className = 'item';
+    const badge = s.status === 'done' ? ['b-done', 'Ready'] : s.status === 'error' ? ['b-err', 'Needs retry'] :
+                  s.status === 'recording' ? ['b-work', 'Recording'] : ['b-work', 'Working…'];
+    b.innerHTML = `<span class="t" dir="auto"></span><span class="m">${s.kind === 'call' ? '📞 Call' : '🎙 Meeting'} · ${fmtDate(s.created)} · ${fmtDur(s.duration)}</span><span><span class="badge ${badge[0]}">${badge[1]}</span></span>`;
+    b.querySelector('.t').textContent = s.title;
+    b.onclick = () => openDetail(s.id);
+    $('list').append(b);
+  }
+}
+async function openDetail(id) { openId = id; show('detail'); await renderDetail(); }
+async function renderDetail() {
+  const s = await getSession(openId); if (!s) return;
+  $('dTitle').textContent = s.title;
+  $('dMeta').textContent = (s.kind === 'call' ? '📞 Phone call' : '🎙 Meeting') + ' · ' + fmtDate(s.created) + ' · ' + fmtDur(s.duration);
+  const done = s.texts.filter(Boolean).length;
+  $('dStatus').textContent = s.status === 'done' ? '' : s.status === 'error' ? '⚠ ' + s.error :
+    s.status === 'recording' ? 'Still recording…' : done < s.chunkCount ? `Turning speech into text… part ${done + 1} of ${s.chunkCount}` : 'Writing the summary…';
+  $('dSummary').textContent = s.summary || '…';
+  $('dTranscript').textContent = s.texts.filter(Boolean).join('\n\n') || '…';
+  $('saveBtn').disabled = $('copyBtn').disabled = s.status !== 'done';
+  $('retryBtn').classList.toggle('hidden', s.status !== 'error');
+  $('resumBtn').classList.toggle('hidden', s.status !== 'done');
+}
+function refresh(id) { if (!$('detail').classList.contains('hidden') && id === openId) renderDetail(); renderList(); }
+
+// ---------- Wiring ----------
+$('recBtn').onclick = () => recording ? stopRecording() : startRecording();
+$('importBtn').onclick = () => $('fileIn').click();
+$('fileIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f); };
+$('back').onclick = () => { openId = null; show('home'); renderList(); };
+$('saveBtn').onclick = async () => saveTxt(await getSession(openId));
+$('copyBtn').onclick = async () => { await navigator.clipboard.writeText(buildTxt(await getSession(openId))); toast('Copied'); };
+$('retryBtn').onclick = () => processAll(openId);
+$('resumBtn').onclick = async () => { const s = await getSession(openId); s.status = 'working'; s.summary = ''; await putSession(s); renderDetail(); queue(openId, () => summarize(openId)); };
+$('delBtn').onclick = async () => { if (!confirm('Delete this recording and its text?')) return; await deleteSession(await getSession(openId)); $('back').onclick(); };
+
+const FIELDS = { sOpenai: 'openai', sAnthropic: 'anthropic', sLang: 'lang', sEngine: 'engine', sTModel: 'tModel', sOModel: 'oModel', sCModel: 'cModel' };
+$('openSettings').onclick = () => { const st = getSettings(); for (const [el, k] of Object.entries(FIELDS)) $(el).value = st[k]; show('settings'); };
+$('closeSettings').onclick = () => show('home');
+$('saveSettings').onclick = () => { const st = getSettings(); for (const [el, k] of Object.entries(FIELDS)) st[k] = $(el).value.trim() || DEFAULTS[k];
+  setSettings(st); toast('Saved'); show('home'); };
+
+// A recording that was cut off (app closed) still has its saved pieces: finish it.
+(async () => {
+  for (const s of await allSessions()) if (s.status === 'recording' || s.status === 'working') {
+    if (s.chunkCount) processAll(s.id); else { s.status = 'error'; s.error = 'Recording was interrupted before any audio was saved.'; await putSession(s); }
+  }
+  renderList();
+})();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
