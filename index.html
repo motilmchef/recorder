@@ -126,6 +126,7 @@
   <div class="row">
     <button id="retryBtn">↻ Try again</button>
     <button id="resumBtn">↻ New summary</button>
+    <button id="redoBtn">↻ Full transcript again</button>
     <button id="delBtn" class="danger">Delete</button>
   </div>
 </section>
@@ -399,22 +400,58 @@ async function processAll(id) {
 }
 
 // ---------- Speech → text (OpenAI) ----------
+const PROMPT = 'Business meeting, lesson or phone call of a chef and café/bakery owner. Speech may switch between Hebrew and English. Write Hebrew in Hebrew letters and English in English letters.';
+const SLICE_S = 120;   // 2-minute slices: short enough that the model never stops writing mid-way
+
 async function transcribeChunk(id, i) {
   let s = await getSession(id);
   if (s.texts[i]) return;
-  const blob = await getChunk(id, i), st = getSettings();
+  const blob = await getChunk(id, i);
   if (!blob || blob.size < 2000) { await updateSession(id, x => x.texts[i] = '(silence)'); refresh(id); return; }
-  const fd = new FormData();
-  fd.append('file', blob, `part${i}.${extFor(blob.type)}`);
+  let slices;
+  try { slices = await sliceAudio(blob); } catch { slices = [blob]; }   // can't decode → send as is
+  const out = [];
+  for (let k = 0; k < slices.length; k++) {
+    if (slices.length > 1) { await updateSession(id, x => x.progress = `part ${i + 1}, ${k + 1}/${slices.length}`); refresh(id); }
+    const prev = out.join(' ').slice(-200);
+    const t = await transcribeBlob(slices[k], `part${i}_${k}.${extFor(slices[k].type)}`, prev);
+    if (t) out.push(t);
+  }
+  const text = out.join(' ').trim();
+  await updateSession(id, x => { x.texts[i] = text || '(silence)'; x.progress = ''; }); refresh(id);
+}
+
+async function sliceAudio(blob) {
+  const rate = 16000;
+  let ctx; try { ctx = new AudioContext({ sampleRate: rate }); } catch { ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+  let audio; try { audio = await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { ctx.close(); }
+  if (audio.duration <= SLICE_S + 30) return [blob];
+  const src = audio.sampleRate, size = src * SLICE_S, chans = [];
+  for (let c = 0; c < audio.numberOfChannels; c++) chans.push(audio.getChannelData(c));
+  const res = [];
+  for (let j = 0; j < audio.length; j += size) {
+    let piece = chans[0].subarray(j, j + size);
+    if (chans.length > 1) {
+      const m = new Float32Array(piece.length);
+      for (const ch of chans) { const q = ch.subarray(j, j + size); for (let k = 0; k < m.length; k++) m[k] += q[k] / chans.length; }
+      piece = m;
+    }
+    if (piece.length > src) res.push(wav(src === rate ? piece : resample(piece, src, rate), rate));   // skip a last scrap under 1 s
+  }
+  return res;
+}
+
+async function transcribeBlob(blob, name, prev) {
+  const st = getSettings(), fd = new FormData();
+  fd.append('file', blob, name);
   fd.append('model', st.tModel);
   fd.append('response_format', 'json');
   if (st.lang) fd.append('language', st.lang);
-  fd.append('prompt', 'Business meeting or phone call of a chef and café/bakery owner. Speech may switch between Hebrew and English. Write Hebrew in Hebrew letters and English in English letters.');
+  fd.append('prompt', prev ? PROMPT + ' Previous words: ' + prev : PROMPT);
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
     method: 'POST', headers: { Authorization: 'Bearer ' + st.openai }, body: fd });
   if (!r.ok) throw new Error('Transcription failed (' + r.status + '): ' + (await r.text()).slice(0, 200));
-  const text = ((await r.json()).text || '').trim();
-  await updateSession(id, x => x.texts[i] = text || '(silence)'); refresh(id);
+  return ((await r.json()).text || '').trim();
 }
 
 // ---------- Summary + highlights ----------
@@ -597,7 +634,7 @@ async function renderDetail() {
   $('dMeta').textContent = (s.kind === 'call' ? '📞 Phone call' : '🎙 Meeting') + ' · ' + fmtDate(s.created) + ' · ' + fmtDur(s.duration);
   const done = s.texts.filter(Boolean).length;
   $('dStatus').textContent = s.status === 'done' ? '' : s.status === 'error' ? '⚠ ' + s.error :
-    s.status === 'recording' ? 'Still recording…' : done < s.chunkCount ? `Turning speech into text… part ${done + 1} of ${s.chunkCount}` : 'Writing the summary…';
+    s.status === 'recording' ? 'Still recording…' : done < s.chunkCount ? `Turning speech into text… part ${done + 1} of ${s.chunkCount}${s.progress ? " (" + s.progress.split(", ")[1] + ")" : ""}` : 'Writing the summary…';
   $('dSummary').textContent = s.summary || '…';
   $('dTranscript').textContent = joinTexts(s) || '…';
   $('saveBtn').disabled = $('copyBtn').disabled = s.status !== 'done';
@@ -616,6 +653,7 @@ async function renderDetail() {
   }
   $('retryBtn').classList.toggle('hidden', s.status !== 'error');
   $('resumBtn').classList.toggle('hidden', s.status !== 'done');
+  $('redoBtn').classList.toggle('hidden', !['done', 'error'].includes(s.status));
 }
 function refresh(id) { if (!$('detail').classList.contains('hidden') && id === openId) renderDetail(); renderList(); }
 
@@ -635,6 +673,9 @@ $('dbxOff').onclick = () => { if (confirm('Stop saving to Dropbox?')) { dbx.set(
 $('copyBtn').onclick = async () => { await navigator.clipboard.writeText(buildTxt(await getSession(openId))); toast('Copied'); };
 $('retryBtn').onclick = () => processAll(openId);
 $('resumBtn').onclick = async () => { await updateSession(openId, x => { x.status = 'working'; x.summary = ''; x.txtUp = false; }); renderDetail(); queue(openId, () => summarize(openId)); };
+$('redoBtn').onclick = async () => {
+  if (!confirm('Write the whole transcript again from the sound? It takes a few minutes.')) return;
+  await updateSession(openId, x => { x.texts = []; x.summary = ''; x.txtUp = false; }); processAll(openId); };
 $('delBtn').onclick = async () => { if (!confirm('Delete this recording and its text?')) return; await deleteSession(await getSession(openId)); $('back').onclick(); };
 
 const FIELDS = { sOpenai: 'openai', sAnthropic: 'anthropic', sLang: 'lang', sEngine: 'engine', sTModel: 'tModel', sOModel: 'oModel', sCModel: 'cModel' };
