@@ -427,7 +427,7 @@ async function saveAudio(s) {
 
 // ---------- Dropbox: saves sound + text automatically into Dropbox/Apps/<app name>/ ----------
 // The App key is a public ID (like a shop's name), not a password. The secret is never used.
-const DROPBOX_APP_KEY = '';
+const DROPBOX_APP_KEY = 'fu4uo3mug4arciu';
 const dbx = {
   get() { try { return JSON.parse(localStorage.getItem('rec-dropbox') || 'null'); } catch { return null; } },
   set(v) { v ? localStorage.setItem('rec-dropbox', JSON.stringify(v)) : localStorage.removeItem('rec-dropbox'); },
@@ -490,7 +490,7 @@ function queueUpload(id) {
 async function uploadPending() { for (const s of await allSessions()) if (!s.audioUp || (s.status === 'done' && !s.txtUp)) queueUpload(s.id); }
 function renderDbx() {
   const on = dbx.connected();
-  $('dbxState').textContent = on ? '✓ Connected. Sound and text save by themselves to Dropbox → Apps folder.' :
+  $('dbxState').textContent = on ? '✓ Connected. Sound and text save by themselves to Dropbox → Apps → MichalRecorder.' :
     'Not connected. Connect once and every recording saves itself.';
   $('dbxConnect').classList.toggle('hidden', on); $('dbxOff').classList.toggle('hidden', !on);
   $('dbxBanner').classList.toggle('hidden', on || !DROPBOX_APP_KEY);
